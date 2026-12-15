@@ -11,7 +11,7 @@ Implementation of the work presented in "Fragment-Grounded Neural Simulation of 
 ## Table of Contents
 
 1. [Installation](#installation)  
-2. [Usage – Simulating Mass Spectra](#usage)
+2. [Usage – Simulating Mass Spectra](#usage) (incl. [Using ICICLE with AI Agents](#using-icicle-with-ai-agents))
 3. [Replicating Paper Results](#replicate-results)  
    3.1 [Data Processing](#data-processing)  
    3.2 [Training Models](#training)   
@@ -150,30 +150,43 @@ from icicle.models.eims_predictor import (
 )
 from icicle.utils.visualization.mass_spectra import plot_mass_spectrum
 
-# Load model with full enumeration (recommended)
-model = EIMSPredictorFromFullEnumeration.load_from_checkpoint(
-    intensity_predictor_checkpoint=ckpt_path
-)
+# Load model with full enumeration (recommended); m/z range is read from the checkpoint
+model = EIMSPredictorFromFullEnumeration(
+    min_mz=None, max_mz=None, bin_width=None,
+    intensity_predictor_checkpoint=ip_ckpt_path,
+).eval()
 
 # Or load with fragment generator
-model = EIMSPredictorWithFragmentGenerator.load_from_checkpoint(
+model = EIMSPredictorWithFragmentGenerator(
     fragment_generator_checkpoint=fg_ckpt_path,
-    intensity_predictor_checkpoint=ip_ckpt_path
-)
+    intensity_predictor_checkpoint=ip_ckpt_path,
+).eval()
 
-# Predict spectrum
-predicted_spectrum = model.predict_from_smiles("CCO")
+# Predict spectrum: dict with mz_bins, intensities, num_fragments, fragments
+result = model.predict_from_smiles("CCO", device="cpu")
 
 # Visualize
 plot_mass_spectrum(
-    spectrum=predicted_spectrum,
-    output_path="ethanol.png"
+    result["mz_bins"],
+    result["intensities"],
+    smiles="CCO",
+    fragments=result["fragments"],
+    max_fragments=5,
+    output_path="ethanol.png",
 )
 ```
 
 For interactive examples, see the Jupyter notebooks in `examples/notebooks/`.
 
-**Note**: Please contact the authors for pre-trained model checkpoints.
+### Using ICICLE with AI Agents
+
+[`skills/icicle/SKILL.md`](skills/icicle/SKILL.md) is a compact guide that lets coding agents (Claude Code, Codex, etc.) use ICICLE: which entry point to use for which task, the Python API and its output format, comparison with experimental spectra, and known pitfalls. To use it with Claude Code, link it into your skills folder:
+
+```bash
+mkdir -p ~/.claude/skills && ln -s "$(pwd)/skills/icicle" ~/.claude/skills/icicle
+```
+
+Other agents can be pointed at the file directly, e.g. by referencing it from `AGENTS.md`.
 
 
 ## Replicating Paper Results <a name="replicate-results"></a>
