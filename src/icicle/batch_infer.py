@@ -16,10 +16,15 @@ results.hdf5
 ├── smiles          (N,)         variable-length UTF-8 string
 ├── intensities     (N, n_bins)  float32   -- zeros for invalid SMILES
 ├── num_fragments   (N,)         int32     -- 0 for invalid
-└── valid           (N,)         bool
+├── valid           (N,)         bool
+├── atlas_smiles    (N,)         vlen str  -- with --save-peak-frags: SMILES whose atom order the masks use
+└── peak_frags      (N,)         vlen uint8 -- with --save-peak-frags: per nonzero bin of `intensities`
+                                           (ascending m/z), the dominant fragment's little-endian atom
+                                           bitmask, ceil(natoms/8) bytes each (ms-pred FRAGS convention)
 """
 
 import argparse
+import glob
 import json
 import logging
 import os
@@ -131,27 +136,30 @@ def _checkpoint_progress_path(shard_path: str) -> str:
     return shard_path + ".progress.json"
 
 
+def _part_paths(shard_path: str) -> List[str]:
+    """Checkpoint part files of a shard, in row order."""
+    return sorted(glob.glob(glob.escape(shard_path) + ".part*.h5"))
+
+
+def _done_path(shard_path: str) -> str:
+    return shard_path + ".done"
+
+
 def _read_resume_state(shard_path: str) -> int:
     """Return number of molecules already durably written to shard (0 if none).
 
-    Reads the row count directly from the HDF5 file itself rather than a
-    separately-written progress.json. A prior version wrote the HDF5 append and
-    the progress.json update as two separate steps; a crash between them
-    (observed routinely in production, with ~1,000 restarts/GPU on an 8-GPU
-    multi-day run) left progress.json under-reporting how many rows were
-    actually committed. On resume, the worker would then re-process and re-
-    append already-written molecules, permanently shifting every subsequent
-    row's smiles-to-intensity alignment for the rest of the shard. The HDF5's
-    own row count is always consistent with the data that's actually there the
-    instant the write completes -- there's no second file that can fall out of
-    sync with it.
+    Each checkpoint is its own part file, written to a temp name and atomically
+    renamed, so a kill mid-write (watchdog SIGKILL, CUDA abort) can only lose the
+    checkpoint in flight. Appending in place to a single HDF5 file corrupted
+    whole shards in production when the kill landed during a write.
     """
-    if not os.path.exists(shard_path):
-        return 0
-    with h5py.File(shard_path, "r") as f:
-        if "smiles" not in f:
-            return 0
-        return int(f["smiles"].shape[0])
+    for tmp in glob.glob(glob.escape(shard_path) + ".part*.h5.tmp"):
+        os.remove(tmp)
+    n = 0
+    for part in _part_paths(shard_path):
+        with h5py.File(part, "r") as f:
+            n += int(f["smiles"].shape[0])
+    return n
 
 
 def _write_checkpoint(
@@ -163,6 +171,7 @@ def _write_checkpoint(
     n_bins: int,
     already_processed: int,
     fragment_masses_buf: Optional[List[Optional[np.ndarray]]] = None,
+    peak_buf: Optional[List[tuple]] = None,
 ):
     """Append buffered results to the shard HDF5 and update the progress
     file."""
@@ -185,58 +194,58 @@ def _write_checkpoint(
                 fm if fm is not None else np.array([], dtype=np.float32)
             )
 
-    mode = "a" if os.path.exists(shard_path) else "w"
-    with h5py.File(shard_path, mode) as f:
-        if "smiles" not in f:
-            # First checkpoint: create resizable datasets
+    if peak_buf is not None:
+        atlas_smiles_arr = np.array([p[0] for p in peak_buf], dtype=object)
+        peak_frags_arr = np.empty(buf_size, dtype=object)
+        peak_frags_arr[:] = [p[1] for p in peak_buf]
+
+    part_path = f"{shard_path}.part{already_processed:010d}.h5"
+    with h5py.File(part_path + ".tmp", "w") as f:
+        f.create_dataset(
+            "smiles",
+            data=np.array(smiles_buf, dtype=object),
+            dtype=str_dt,
+            maxshape=(None,),
+        )
+        f.create_dataset(
+            "intensities",
+            data=intensities_arr,
+            compression="gzip",
+            compression_opts=4,
+            chunks=(min(1000, buf_size), n_bins),
+            maxshape=(None, n_bins),
+        )
+        f.create_dataset(
+            "num_fragments",
+            data=np.array(num_frags_buf, dtype=np.int32),
+            maxshape=(None,),
+        )
+        f.create_dataset(
+            "valid",
+            data=np.array(valid_buf, dtype=bool),
+            maxshape=(None,),
+        )
+        if save_frags:
             f.create_dataset(
-                "smiles",
-                data=np.array(smiles_buf, dtype=object),
+                "fragment_masses",
+                data=frag_arr,
+                dtype=vlen_f32,
+                maxshape=(None,),
+            )
+        if peak_buf is not None:
+            f.create_dataset(
+                "atlas_smiles",
+                data=atlas_smiles_arr,
                 dtype=str_dt,
                 maxshape=(None,),
             )
             f.create_dataset(
-                "intensities",
-                data=intensities_arr,
-                compression="gzip",
-                compression_opts=4,
-                chunks=(min(1000, buf_size), n_bins),
-                maxshape=(None, n_bins),
-            )
-            f.create_dataset(
-                "num_fragments",
-                data=np.array(num_frags_buf, dtype=np.int32),
+                "peak_frags",
+                data=peak_frags_arr,
+                dtype=h5py.vlen_dtype(np.uint8),
                 maxshape=(None,),
             )
-            f.create_dataset(
-                "valid",
-                data=np.array(valid_buf, dtype=bool),
-                maxshape=(None,),
-            )
-            if save_frags:
-                f.create_dataset(
-                    "fragment_masses",
-                    data=frag_arr,
-                    dtype=vlen_f32,
-                    maxshape=(None,),
-                )
-        else:
-            # Subsequent checkpoints: resize and append
-            cur = f["smiles"].shape[0]
-            new = cur + buf_size
-            f["smiles"].resize((new,))
-            f["smiles"][cur:new] = np.array(smiles_buf, dtype=object)
-            f["intensities"].resize((new, n_bins))
-            f["intensities"][cur:new] = intensities_arr
-            f["num_fragments"].resize((new,))
-            f["num_fragments"][cur:new] = np.array(
-                num_frags_buf, dtype=np.int32
-            )
-            f["valid"].resize((new,))
-            f["valid"][cur:new] = np.array(valid_buf, dtype=bool)
-            if save_frags:
-                f["fragment_masses"].resize((new,))
-                f["fragment_masses"][cur:new] = frag_arr
+    os.replace(part_path + ".tmp", part_path)
 
     # Heartbeat file for the workstation script's stall watchdog (detects a
     # wedged process by file size no longer growing) and as a "shard still
@@ -267,6 +276,7 @@ def _worker(
     threshold: float,
     checkpoint_every: int,
     save_fragments: bool = False,
+    save_peak_frags: bool = False,
 ):
     # Register preemption signal handlers in this spawned process.
     signal.signal(signal.SIGUSR1, _handle_preemption_signal)
@@ -309,14 +319,10 @@ def _worker(
 
     chunk_total = row_end - row_start
 
-    # Shard exists but no progress (heartbeat) file means the worker
-    # finished cleanly on a previous run (progress file is deleted on clean
-    # completion in the success path below). Skip -- distinct from
-    # already_done == 0, which can also legitimately mean "shard file
-    # exists but crashed before its first checkpoint ever landed."
-    if os.path.exists(shard_path) and not os.path.exists(
-        _checkpoint_progress_path(shard_path)
-    ):
+    # Only an explicit marker means complete: a crash before the first
+    # checkpoint's progress file landed used to look like "done" and silently
+    # skipped the whole shard.
+    if os.path.exists(_done_path(shard_path)):
         log.info(
             f"Shard {shard_path} already complete, skipping.", extra=extra
         )
@@ -381,6 +387,7 @@ def _worker(
     fragment_masses_buf: List[Optional[np.ndarray]] = (
         [] if save_fragments else None
     )
+    peak_buf: Optional[List[tuple]] = [] if save_peak_frags else None
     n_bins: Optional[int] = None
     batches_since_ckpt = 0
 
@@ -393,7 +400,7 @@ def _worker(
     _ckpt_thread: Optional[threading.Thread] = None
 
     def _flush_checkpoint_async(
-        s_buf, i_buf, nf_buf, v_buf, n_b, a_done, fm_buf=None
+        s_buf, i_buf, nf_buf, v_buf, n_b, a_done, fm_buf=None, pk_buf=None
     ):
         """Start a background thread to append buffered results to the shard.
 
@@ -416,6 +423,7 @@ def _worker(
                 n_b,
                 a_done,
                 fm_buf,
+                pk_buf,
             ),
             daemon=True,
         )
@@ -444,6 +452,7 @@ def _worker(
         max_nodes=max_nodes,
         threshold=threshold,
         failure_log_path=shard_path + ".failures",
+        peak_frags=save_peak_frags,
     ):
         batch_smiles = smiles_chunk[done : done + len(batch_results)]
         for smi, res in zip(batch_smiles, batch_results):
@@ -454,6 +463,8 @@ def _worker(
                 valid_buf.append(False)
                 if fragment_masses_buf is not None:
                     fragment_masses_buf.append(None)
+                if peak_buf is not None:
+                    peak_buf.append(("", np.zeros(0, dtype=np.uint8)))
             else:
                 arr = np.array(res["intensities"], dtype=np.float32)
                 if n_bins is None:
@@ -468,6 +479,13 @@ def _worker(
                         np.asarray(fm, dtype=np.float32)
                         if fm is not None
                         else None
+                    )
+                if peak_buf is not None:
+                    peak_buf.append(
+                        (
+                            res.get("atlas_smiles", ""),
+                            res.get("peak_frags", np.zeros(0, dtype=np.uint8)),
+                        )
                     )
 
         done += len(batch_results)
@@ -490,6 +508,7 @@ def _worker(
                     n_bins,
                     already_done,
                     fragment_masses_buf,
+                    peak_buf,
                 )
             pbar.close()
             sys.exit(2)  # 2 = gracefully preempted; main will skip merge
@@ -509,6 +528,7 @@ def _worker(
                 list(fragment_masses_buf)
                 if fragment_masses_buf is not None
                 else None,
+                list(peak_buf) if peak_buf is not None else None,
             )
             already_done += len(smiles_buf)
             smiles_buf.clear()
@@ -517,6 +537,8 @@ def _worker(
             valid_buf.clear()
             if fragment_masses_buf is not None:
                 fragment_masses_buf.clear()
+            if peak_buf is not None:
+                peak_buf.clear()
             batches_since_ckpt = 0
             torch.cuda.empty_cache()
 
@@ -537,11 +559,13 @@ def _worker(
             n_bins,
             already_done,
             fragment_masses_buf,
+            peak_buf,
         )
 
     pbar.close()
 
-    # Remove progress file — shard is complete
+    # Shard is complete: mark it and remove the heartbeat file.
+    Path(_done_path(shard_path)).touch()
     progress_path = _checkpoint_progress_path(shard_path)
     if os.path.exists(progress_path):
         os.remove(progress_path)
@@ -612,9 +636,11 @@ def _merge_shards(shard_paths: List[str], output_path: str):
     )
 
     # Peek at first shard to get n_bins and check for fragment_masses
-    with h5py.File(shard_paths[0], "r") as f0:
+    part_paths = [p for s in shard_paths for p in _part_paths(s)]
+    with h5py.File(part_paths[0], "r") as f0:
         n_bins = f0["intensities"].shape[1]
         has_frag_masses = "fragment_masses" in f0
+        peak_keys = [k for k in ("atlas_smiles", "peak_frags") if k in f0]
 
     str_dt = h5py.special_dtype(vlen=str)
     # Stream shards one at a time — never holds more than one shard in RAM
@@ -643,10 +669,17 @@ def _merge_shards(shard_paths: List[str], output_path: str):
                 maxshape=(None,),
                 dtype=h5py.vlen_dtype(np.float32),
             )
+        for k in peak_keys:
+            out.create_dataset(
+                k,
+                shape=(0,),
+                maxshape=(None,),
+                dtype=str_dt if k == "atlas_smiles" else h5py.vlen_dtype(np.uint8),
+            )
 
         n_total = 0
         valid_total = 0
-        for path in shard_paths:
+        for path in part_paths:
             with h5py.File(path, "r") as f:
                 n = f["intensities"].shape[0]
                 smiles = f["smiles"][:]
@@ -668,6 +701,9 @@ def _merge_shards(shard_paths: List[str], output_path: str):
                     fm = f["fragment_masses"][:]
                     ds_fm.resize(n_total + n, axis=0)
                     ds_fm[n_total : n_total + n] = fm
+                for k in peak_keys:
+                    out[k].resize(n_total + n, axis=0)
+                    out[k][n_total : n_total + n] = f[k][:]
 
                 n_total += n
                 valid_total += int(valid.sum())
@@ -682,9 +718,12 @@ def _merge_shards(shard_paths: List[str], output_path: str):
         extra=extra,
     )
 
-    # Clean up shards
-    for path in shard_paths:
+    # Clean up shard parts and markers
+    for path in part_paths:
         os.remove(path)
+    for path in shard_paths:
+        if os.path.exists(_done_path(path)):
+            os.remove(_done_path(path))
 
 
 def main():
@@ -792,6 +831,15 @@ def main():
             "(_shard_<id>.hdf5). Defaults to the 0-based rank within --gpus. "
             "Set explicitly when launching one independent process per GPU "
             "(each with --num-gpus 1) so shards don't collide."
+        ),
+    )
+    parser.add_argument(
+        "--save-peak-frags",
+        action="store_true",
+        help=(
+            "Also store 'atlas_smiles' and per-peak dominant-fragment atom bitmasks "
+            "'peak_frags' (ICEBERG-atlas FRAGS convention). Needed for "
+            "examples/scripts/inference/export_atlas_mgf.py."
         ),
     )
     parser.add_argument(
@@ -914,6 +962,7 @@ def main():
                 args.threshold,
                 args.checkpoint_every,
                 args.save_fragments,
+                args.save_peak_frags,
             ),
         )
         p.start()

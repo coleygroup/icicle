@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Union
 import dgl
 import dgl.nn as dgl_nn
 import torch
+import torch_scatter
 from torch import nn
 
 from icicle.data.fragmentation_engine import MAX_BONDS
@@ -493,7 +494,13 @@ class IntensityPredictor(BaseIntensityModel):
             mz_mask = (self.inten_buckets >= self.lower_mz_cutoff).float()
             output_binned = output_binned * mz_mask.unsqueeze(0)
 
-        return {"output_binned": output_binned}
+        # Monoisotopic per-(fragment, H-shift) contribution and its bin, for peak attribution.
+        return {
+            "output_binned": output_binned,
+            "frag_contrib": raw_output
+            * attention_normalized_per_spectrum.view_as(raw_output),
+            "frag_bins": bin_indices.view_as(raw_output),
+        }
 
     def _process_non_isotope_binning(
         self,
@@ -684,7 +691,20 @@ class IntensityPredictor(BaseIntensityModel):
                 intensities_binned[i].cpu() for i in range(len(num_frags))
             ]
 
-        return {"spec": intensity_list}
+        if not kwargs.get("peak_frags"):
+            return {"spec": intensity_list}
+
+        # Per bin, the padded fragment index with the largest monoisotopic contribution (-1: none).
+        contrib = outputs["frag_contrib"]
+        B, F, H = contrib.shape
+        best, arg = torch_scatter.scatter_max(
+            contrib.reshape(B, -1),
+            outputs["frag_bins"].reshape(B, -1),
+            dim=1,
+            dim_size=self.mass_bins,
+        )
+        top = torch.where(best > 0, arg // H, -1)
+        return {"spec": intensity_list, "bin_top_frag": top.cpu()}
 
     def _common_step(
         self, batch: Dict[str, torch.Tensor], name: str = "train"

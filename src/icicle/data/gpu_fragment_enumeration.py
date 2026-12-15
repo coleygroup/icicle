@@ -126,7 +126,7 @@ def enumerate_fragments_gpu(
     n_frags = batched_frags.batch_size
 
     if max_nodes is not None and n_frags > max_nodes:
-        cap_idx = broken_t.argsort()[:max_nodes]
+        cap_idx = broken_t.argsort(stable=True)[:max_nodes]
         batched_frags, _, _ = slice_batched_graph(batched_frags, cap_idx)
         broken_t = broken_t[cap_idx]
         n_frags = max_nodes
@@ -205,8 +205,11 @@ def enumerate_fragments_gpu_batched(
     MOL_STRIDE: int = 10**12
     # Random projection collapses H-dim hash to scalar; MOL_STRIDE namespaces by molecule
     # so duplicate detection works across all M molecules without a Python set per mol.
-    _hash_proj = torch.randn(H_DIM, device=device, dtype=torch.float32).mul_(
-        1e8
+    # Fixed seed: a fresh random projection per batch made dedup (and hence spectra) vary run to run.
+    _hash_proj = (
+        torch.randn(H_DIM, generator=torch.Generator().manual_seed(0))
+        .to(device)
+        .mul_(1e8)
     )
 
     def _to_keys(
@@ -232,7 +235,7 @@ def enumerate_fragments_gpu_batched(
                 for m in range(M):
                     m_loc = (fm == m).nonzero(as_tuple=True)[0]
                     if m_loc.numel() > max_nodes:
-                        m_loc = m_loc[fb[m_loc].argsort()[:max_nodes]]
+                        m_loc = m_loc[fb[m_loc].argsort(stable=True)[:max_nodes]]
                     if m_loc.numel() > 0:
                         capped.append(m_loc)
                 if not capped:
@@ -297,15 +300,15 @@ def enumerate_fragments_gpu_batched(
         # Intra-batch dedup: same fragment reachable via multiple paths.
         new_keys_keep = new_keys[keep_idx_all]
         unique_keys, inv = torch.unique(
-            new_keys_keep, return_inverse=True, sorted=False
+            new_keys_keep, return_inverse=True, sorted=True
         )
         n_keep = keep_idx_all.numel()
         # first_occ[c] = index of the first element with inv == c
-        first_occ = torch.empty(
-            unique_keys.shape[0], dtype=torch.long, device=device
-        )
-        first_occ.scatter_(
-            0, inv.flip(0), torch.arange(n_keep, device=device).flip(0)
+        # scatter_reduce(amin) is deterministic; scatter_ with duplicate indices is not on CUDA.
+        first_occ = torch.full(
+            (unique_keys.shape[0],), n_keep, dtype=torch.long, device=device
+        ).scatter_reduce_(
+            0, inv, torch.arange(n_keep, device=device), "amin"
         )
         keep_idx = keep_idx_all[first_occ]
 
@@ -333,7 +336,7 @@ def enumerate_fragments_gpu_batched(
             for m in range(M):
                 if frags_per_mol_tmp[m].item() > max_nodes:
                     idx_m = (mol_ids_cat == m).nonzero(as_tuple=True)[0]
-                    excess = idx_m[broken_cat[idx_m].argsort()[max_nodes:]]
+                    excess = idx_m[broken_cat[idx_m].argsort(stable=True)[max_nodes:]]
                     keep_mask[excess] = False
             keep_idx = keep_mask.nonzero(as_tuple=True)[0]
             batched_frags, _, _ = slice_batched_graph(batched_frags, keep_idx)
@@ -459,3 +462,75 @@ def populate_frag_to_entry_from_gpu(
             max_remove_hs=0,
             max_add_hs=0,
         )
+
+
+def peak_frag_masks(
+    graphs: dgl.DGLGraph,
+    ind_maps: torch.Tensor,
+    num_frags: List[int],
+    bin_top_frag: torch.Tensor,
+    specs: List[torch.Tensor],
+    items: List[Dict[str, Any]],
+    max_isotopes: int = 3,
+) -> List[np.ndarray]:
+    """Atom bitmask of the dominant fragment for every nonzero bin of each spectrum.
+
+    Bit ``i`` is atom ``i`` of ``item["atlas_smiles"]`` (the ms-pred/ICEBERG
+    ``FRAGS`` convention). Masks are little-endian, ``ceil(natoms / 8)`` bytes
+    per peak, peaks in ascending m/z of the nonzero bins of ``specs[m]``.
+    Isotope-only bins inherit the nearest attributed bin up to ``max_isotopes``
+    below; peaks still unattributed get an all-zero mask.
+
+    Parameters
+    ----------
+    graphs : dgl.DGLGraph
+        Batched fragment graphs, rows grouped by molecule (ndata ``n_id``).
+    ind_maps : torch.Tensor
+        Molecule index of each fragment graph.
+    num_frags : list of int
+        Fragments per molecule.
+    bin_top_frag : torch.Tensor
+        ``[M, n_bins]`` per-molecule fragment index per bin (-1: none).
+    specs : list of torch.Tensor
+        Binned predicted spectra, one per molecule.
+    items : list of dict
+        Dataset items carrying ``atom_rank``.
+    max_isotopes : int
+        Isotope look-back distance in bins.
+
+    Returns
+    -------
+    list of np.ndarray
+        Flat uint8 mask bytes per molecule.
+    """
+    n_nodes = graphs.batch_num_nodes()
+    dev = n_nodes.device
+    frag_of_node = torch.repeat_interleave(
+        torch.arange(len(n_nodes), device=dev), n_nodes
+    )
+    ranks = [it["atom_rank"] for it in items]
+    atom_off = torch.tensor([0] + [len(r) for r in ranks[:-1]], device=dev).cumsum(0)
+    pos = torch.cat(ranks).to(dev)[
+        atom_off[ind_maps[frag_of_node]] + graphs.ndata["n_id"]
+    ]
+    bits = torch.zeros(
+        len(n_nodes), max(len(r) for r in ranks), dtype=torch.bool, device=dev
+    )
+    bits[frag_of_node, pos] = True
+    packed = np.packbits(bits.cpu().numpy(), axis=1, bitorder="little")
+    frag_off = np.concatenate([[0], np.cumsum(num_frags)[:-1]]).astype(int)
+
+    out = []
+    for m in range(len(items)):
+        peaks = np.nonzero(np.asarray(specs[m]) > 0)[0]
+        top = bin_top_frag[m].numpy()
+        f = top[peaks]
+        for k in range(1, max_isotopes + 1):
+            miss = f < 0
+            f[miss] = top[np.maximum(peaks[miss] - k, 0)]
+        n_bytes = -(-len(ranks[m]) // 8)
+        masks = np.zeros((len(peaks), n_bytes), dtype=np.uint8)
+        ok = f >= 0
+        masks[ok] = packed[frag_off[m] + f[ok], :n_bytes]
+        out.append(masks.reshape(-1))
+    return out

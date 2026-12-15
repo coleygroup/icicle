@@ -37,12 +37,17 @@ set -uo pipefail
 cd "$(dirname "$0")/../../.." || exit 1
 
 CKPT="${CKPT:-checkpoints/entropy_random_s1/checkpoints/best-model-val_loss=0.1183-epoch=48.ckpt}"
-INPUT="${INPUT:-/tmp/PubChem_filtered_for_AIRI.csv}"  # copy from data/PubChem/ to local disk first to avoid NFS contention
+INPUT="${INPUT:-/dev/shm/PubChem_filtered_for_AIRI.csv}"  # copy from data/PubChem/ to local RAM disk first to avoid NFS contention
+# multiprocessing/DataLoader temp files: /tmp is a small shared tmpfs that other users have filled
+# (0 free inodes), which makes workers fail or hang. /dev/shm has ample inodes.
+export TMPDIR="${TMPDIR_OVERRIDE:-/dev/shm/icicle_tmp_$USER}"
+mkdir -p "$TMPDIR"
 OUTPUT="${OUTPUT:-results/inference/pubchem_predictions_rerun_260710.hdf5}"
 NUM_GPUS="${NUM_GPUS:-8}"
 NUM_WORKERS="${NUM_WORKERS:-4}"   # DataLoader workers per GPU
 BATCH_SIZE="${BATCH_SIZE:-32}"
 MAX_NODES="${MAX_NODES:-100}"
+EXTRA_ARGS="${EXTRA_ARGS:-}"   # e.g. "--save-peak-frags" for the ATLAS export
 SHARD_DIR="$(dirname "$OUTPUT")"   # shard files, progress json, and locks all live next to OUTPUT
 LOG_DIR="${LOG_DIR:-$SHARD_DIR/gpu_logs}"
 STALL_TIMEOUT_S=900   # kill+restart a GPU if its shard progress file hasn't
@@ -142,6 +147,7 @@ run_gpu() {
             --batch-size "$BATCH_SIZE" \
             --max-nodes "$MAX_NODES" \
             --no-header --smiles-col-idx 0 \
+            $EXTRA_ARGS \
             >> "$log_file" 2>&1 &
         local worker_pid=$!
 
@@ -153,8 +159,7 @@ run_gpu() {
         kill "$watchdog_pid" 2>/dev/null
         echo "[$(date)] [GPU $gpu_id] Exited with code $exit_code" >> "$log_file"
 
-        if [ ! -f "$SHARD_DIR/_shard_${gpu_id}.hdf5.progress.json" ] \
-           && [ -f "$SHARD_DIR/_shard_${gpu_id}.hdf5" ]; then
+        if [ -f "$SHARD_DIR/_shard_${gpu_id}.hdf5.done" ]; then
             echo "[$(date)] [GPU $gpu_id] Shard complete." >> "$log_file"
             break
         fi

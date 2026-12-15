@@ -2,8 +2,7 @@
 
 Run once after all 8 independent per-GPU batch_infer.py processes (launched
 via examples/scripts/inference/batch_infer_pubchem_workstation.sh) have
-finished -- i.e. no results/inference/_shard_*.hdf5.progress.json files
-remain.
+finished -- i.e. every results/inference/_shard_N.hdf5.done marker exists.
 
 Usage
 -----
@@ -37,12 +36,12 @@ def main():
         str(output_dir / f"_shard_{i}.hdf5") for i in range(args.num_shards)
     ]
 
-    incomplete = [p for p in shard_paths if glob.glob(p + ".progress.json")]
+    incomplete = [p for p in shard_paths if not Path(p + ".done").exists()]
     if incomplete:
         raise SystemExit(
             f"Shards still in progress, aborting merge: {incomplete}"
         )
-    missing = [p for p in shard_paths if not Path(p).exists()]
+    missing = [p for p in shard_paths if not glob.glob(glob.escape(p) + ".part*.h5")]
     if missing:
         raise SystemExit(f"Missing shard files, aborting merge: {missing}")
 

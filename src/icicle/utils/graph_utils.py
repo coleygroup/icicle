@@ -337,7 +337,7 @@ def batch_remove_single_atoms(
         comp_for_cut += 1
     comp_flat = torch.unique(comp_flat, return_inverse=True)[1]
 
-    perm = torch.argsort(comp_flat)
+    perm = torch.argsort(comp_flat, stable=True)
     subg = dgl.reorder_graph(
         subg, "custom", permute_config={"nodes_perm": perm}
     )

@@ -91,8 +91,9 @@ class MultiHeadAttention(nn.Module):
 
     def self_attention(self, x, mem, lengths_x, lengths_mem):
         batch_size = len(lengths_x)
-        max_len_x = max(lengths_x)
-        max_len_mem = max(lengths_mem)
+        # .max() not builtin max(): iterating a CUDA tensor syncs once per element.
+        max_len_x = int(lengths_x.max())
+        max_len_mem = int(lengths_mem.max())
         device = x.device
 
         lengths_x = lengths_x.clone().detach().long().to(device)

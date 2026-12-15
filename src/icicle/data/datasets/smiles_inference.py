@@ -78,10 +78,19 @@ class RootGraphInferenceDataset(torch.utils.data.Dataset):
             )
             g = root_info["graph"]
             g.ndata["n_id"] = torch.arange(g.num_nodes(), dtype=torch.long)
+            # Fragment bitmasks index engine.mol atoms; atom_rank maps them to atlas_smiles atom order.
+            atlas_smiles = Chem.MolToSmiles(engine.mol)
+            order = engine.mol.GetPropsAsDict(True, True)[
+                "_smilesAtomOutputOrder"
+            ]
+            atom_rank = torch.empty(len(order), dtype=torch.long)
+            atom_rank[torch.tensor(list(order))] = torch.arange(len(order))
             return {
                 "idx": idx,
                 "valid": True,
                 "smiles": smiles,
+                "atlas_smiles": atlas_smiles,
+                "atom_rank": atom_rank,
                 "engine": engine,
                 "root_graph": g,
             }

@@ -1,9 +1,10 @@
 # ICICLE
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22854374.svg)](https://doi.org/10.5281/zenodo.22854374)
-[![Preprint](https://img.shields.io/badge/preprint-ChemRxiv-blue)](https://chemrxiv.org/doi/full/10.26434/chemrxiv.15008135/v1)
+[![Paper](https://img.shields.io/badge/Anal.%20Chem.-2026-blue)](https://doi.org/10.1021/acs.analchem.6c06136)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-CRG--MIT%2FICICLE-yellow)](https://huggingface.co/CRG-MIT/ICICLE)
 
-Implementation of the work presented in "Structure elucidation of unknown molecules with physics-constrained neural simulation of electron ionization mass spectrometry". This codebase contains scripts to preprocess data, models, baselines, evaluation pipelines, visualization functions, and example data to replicate results from the paper.
+Implementation of the work presented in "Fragment-Grounded Neural Simulation of Electron Ionization Mass Spectra at Library Scale" (*Anal. Chem.* **2026**, 98 (45), 33302–33311). This codebase contains scripts to preprocess data, models, baselines, evaluation pipelines, visualization functions, and example data to replicate results from the paper.
 
 ![](assets/asset.jpeg)
 
@@ -59,6 +60,10 @@ If you get the error message `Warning: lazyInitCUDA is deprecated. Please use la
 
 ## Usage – Simulating Mass Spectra <a name="usage"></a>
 
+### Model Weights
+
+Trained checkpoints are hosted at [huggingface.co/CRG-MIT/ICICLE](https://huggingface.co/CRG-MIT/ICICLE). Because the models were trained on the NIST 23 mass spectral library, access is gated: request access on the Hugging Face page and provide proof of a valid NIST 23 license. Once approved, download a checkpoint and pass its path to `--intensity-predictor` below.
+
 ### Command Line Inference
 
 Run predictions with pretrained checkpoints using the command line interface:
@@ -84,6 +89,12 @@ uv run src/icicle/main.py \
 - `--output-folder`: Directory to save predictions
 
 **Note**: This runs full enumeration with MAGMa and predicts intensities using the Intensity Predictor (recommended). Optionally, you can use a Fragment Generator checkpoint to predict fragments instead of full enumeration.
+
+### Comparing with Experimental Agilent GC-MS Runs
+
+`examples/scripts/inference/compare_exp_spectra.py` reads ChemStation `.d/data.ms` files, extracts a background-subtracted spectrum at the TIC apex, and writes mirror-plot SVGs plus an interactive HTML (chromatogram + per-peak fragment hover). Pass one `--sample LABEL SMILES path/to/data.ms [RTMIN-RTMAX]` per spectrum; the optional RT window picks a peak other than the largest (e.g. a second diastereomer). The `.ms` parsing is walked through in `examples/notebooks/dev/read_chemstation_ms.ipynb`.
+
+For an interactive walkthrough with your own data, open `examples/notebooks/demo/experimental_spectrum_comparison.ipynb` (no example data is shipped; set `SPECTRUM_PATH` and `CANDIDATES` in the first cell). It loads a ChemStation run or a plain two-column `m/z intensity` export from any instrument, ranks candidate structures by spectral similarity, draws the mirror plot, and shows the fragment ICICLE assigns to each major peak.
 
 ### Large-Scale GPU Inference (`batch_infer.py`)
 
@@ -114,7 +125,7 @@ uv run src/icicle/batch_infer.py \
 - `--num-gpus N` / `--gpus 0,1,2,3`: number of GPUs or explicit GPU indices
 - `--batch-size`: molecules per GPU forward pass (default 64)
 - `--num-workers`: DataLoader workers per GPU for root-graph preprocessing (default 4)
-- `--max-nodes`: skip molecules with more heavy atoms than this (default 50)
+- `--max-nodes`: maximum number of fragments kept per molecule (default 50; 100 used for PubChem)
 - `--checkpoint-every N`: flush results to disk every N batches — enables resume on crash
 - `--start-idx` / `--end-idx`: row range (inclusive/exclusive) for splitting a large file across machines
 - `--no-header` / `--smiles-col-idx`: for headerless CSV/TSV files
@@ -709,12 +720,15 @@ Output dirs follow the `<model>_scaffold_s<seed>` naming convention
 ## Citation <a name="citation"></a>
 
 ```
-@misc{lederbauer2026structure,
-  title  = {Fragment-Grounded Neural Simulation of Electron Ionization Mass Spectra at Library Scale},
-  author = {Lederbauer, Magdalena and Wang, Runzhong and Coley, Connor},
-  year   = {2026},
-  note   = {ChemRxiv preprint},
-  doi    = {10.26434/chemrxiv.15008135.v1},
-  url    = {https://doi.org/10.26434/chemrxiv.15008135.v1}
+@article{lederbauer2026fragment,
+  title   = {Fragment-Grounded Neural Simulation of Electron Ionization Mass Spectra at Library Scale},
+  author  = {Lederbauer, Magdalena and Wang, Runzhong and Coley, Connor W.},
+  journal = {Analytical Chemistry},
+  volume  = {98},
+  number  = {45},
+  pages   = {33302--33311},
+  year    = {2026},
+  doi     = {10.1021/acs.analchem.6c06136},
+  url     = {https://doi.org/10.1021/acs.analchem.6c06136}
 }
 ```

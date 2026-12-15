@@ -30,6 +30,7 @@ from icicle.data.fragmentation_engine import (
 from icicle.data.gpu_fragment_enumeration import (
     enumerate_fragments_gpu,
     enumerate_fragments_gpu_batched,
+    peak_frag_masks,
     populate_frag_to_entry_from_gpu,
 )
 from icicle.data.tree_processing import TreeProcessingConfig, TreeProcessor
@@ -780,6 +781,7 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
         h_shift_range,
         empty,
         batch_idx_range=None,
+        peak_frags=False,
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """Per-molecule fallback when batched GPU forward pass hits OOM."""
@@ -817,6 +819,7 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
                         max_remove_hs=inp.get("max_remove_hs"),
                         root_form_vecs=inp.get("root_form_vecs"),
                         frag_form_vecs=inp.get("frag_form_vecs"),
+                        peak_frags=peak_frags,
                     )
             except Exception as e:
                 logging.warning(
@@ -846,12 +849,24 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
                     base_masses_np=frag_masses,
                     engine=item["engine"],
                 )
+            if peak_frags:
+                masks = peak_frag_masks(
+                    inp["graphs"],
+                    torch.zeros(nf, dtype=torch.long, device=device),
+                    [nf],
+                    res["bin_top_frag"],
+                    res["spec"],
+                    [item],
+                )
             del inp
             r = self._format_spectrum_result(
                 {"spec": [res["spec"][0]]}, item["engine"], item["smiles"]
             )
             r["num_fragments"] = nf
             r["fragment_masses"] = frag_masses
+            if peak_frags:
+                r["peak_frags"] = masks[0]
+                r["atlas_smiles"] = item["atlas_smiles"]
             per_mol_results[item["idx"]] = r
             del res
         if batch_idx_range is None:
@@ -869,6 +884,7 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
         num_workers: int = 0,
         populate_fragments: bool = False,
         failure_log_path: Optional[str] = None,
+        peak_frags: bool = False,
         **kwargs,
     ):
         """Streaming inference with GPU-accelerated fragment enumeration.
@@ -882,6 +898,9 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
             If True, populate result["fragments"] for visualisation. Fragment atom
             membership is recovered from n_id ndata without a separate CPU BFS.
             Set False (default) for large-scale inference where this overhead is unwanted.
+        peak_frags : bool
+            If True, add result["peak_frags"] (dominant-fragment atom bitmask per
+            nonzero bin, see ``peak_frag_masks``) and result["atlas_smiles"].
         """
         if isinstance(smiles_list, str):
             smiles_list = [smiles_list]
@@ -963,6 +982,7 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
                     h_shift_range,
                     empty,
                     batch_idx_range=batch_idx_range,
+                    peak_frags=peak_frags,
                     **kwargs,
                 )
                 continue
@@ -989,6 +1009,7 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
                             max_remove_hs=bi.get("max_remove_hs"),
                             root_form_vecs=bi.get("root_form_vecs"),
                             frag_form_vecs=bi.get("frag_form_vecs"),
+                            peak_frags=peak_frags,
                         )
                     )
             except Exception as batch_e:
@@ -1037,6 +1058,7 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
                     h_shift_range,
                     empty,
                     batch_idx_range=batch_idx_range,
+                    peak_frags=peak_frags,
                     **kwargs,
                 )
                 continue
@@ -1053,6 +1075,16 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
                         torch.zeros(1, dtype=torch.long),
                         pop_num_nodes[:-1].cumsum(0),
                     ]
+                )
+
+            if peak_frags:
+                batch_masks = peak_frag_masks(
+                    bi["graphs"],
+                    bi["ind_maps"],
+                    num_frags_list,
+                    intensity_result["bin_top_frag"],
+                    intensity_result["spec"],
+                    valid_items,
                 )
 
             batch_results: Dict[int, Any] = {}
@@ -1080,6 +1112,9 @@ class EIMSPredictorFromFullEnumeration(_BaseEIMSPredictor):
                 n_f = num_frags_list[rank]
                 r["num_fragments"] = n_f
                 r["fragment_masses"] = _base_masses[rank, :n_f].cpu().numpy()
+                if peak_frags:
+                    r["peak_frags"] = batch_masks[rank]
+                    r["atlas_smiles"] = item["atlas_smiles"]
                 batch_results[item["idx"]] = r
 
             lo, hi = batch_idx_range
